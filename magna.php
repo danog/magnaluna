@@ -2390,6 +2390,96 @@ namespace {
             return new LocalFile(self::isRtmp($call) ? self::VIDEO_RTMP : self::VIDEO);
         }
 
+        /**
+         * How long, in seconds, we keep publishing just the default video to an RTMP server (an RTMP stream, or the
+         * livestream of a group or channel nobody watches) before we stop: RTMP tells us nothing of who watches, and
+         * oncall.mp4 takes about 5 Mbit/s for each.
+         */
+        private const RTMP_IDLE_LIMIT = 600;
+
+        /**
+         * Since when each RTMP output (by "stream:<ID>" or "call:<ID>") has only played the default video.
+         *
+         * @var array<string, int>
+         */
+        private array $rtmpIdleSince = [];
+
+        /**
+         * Whether a call plays nothing but the default video (or nothing at all).
+         */
+        private static function playsOnlyDefault(MediaPlayer $call): bool
+        {
+            $current = $call->getCurrent();
+            return $current === null || ($current instanceof LocalFile && $current->file === self::defaultVideo($call)->file);
+        }
+
+        /**
+         * Stop the RTMP streams, and leave the livestreams nobody watches, that have played only the default video
+         * for RTMP_IDLE_LIMIT seconds (not our own live story).
+         */
+        #[Cron(period: 60)]
+        public function stopIdleRtmp(): void
+        {
+            $now = time();
+            $idle = [];
+            foreach ($this->getRtmpStreams() as $stream) {
+                $key = "stream:{$stream->id}";
+                if (!self::playsOnlyDefault($stream)) {
+                    continue;
+                }
+                $idle[$key] = $since = $this->rtmpIdleSince[$key] ?? $now;
+                if ($now - $since < self::RTMP_IDLE_LIMIT) {
+                    continue;
+                }
+                unset($idle[$key]);
+                $this->logger("Stopping $stream: it played only the default video for ".($now - $since).' seconds', Logger::WARNING);
+                try {
+                    $stream->close();
+                } catch (Throwable $e) {
+                    $this->logger($e);
+                    continue;
+                }
+                $starter = $this->rtmpStarters[$stream->id] ?? null;
+                unset($this->rtmpStarters[$stream->id]);
+                if ($starter !== null) {
+                    try {
+                        $this->sendMessage(
+                            peer: $starter,
+                            message: self::formatCommands("I stopped streaming to {$stream->url}: nothing was played there for ".intdiv(self::RTMP_IDLE_LIMIT, 60).' minutes. Send `/play <RTMP URL> <URL of a file>` to stream again.'),
+                            parseMode: ParseMode::HTML,
+                            noWebpage: true,
+                        );
+                    } catch (Throwable $e) {
+                        $this->logger($e);
+                    }
+                }
+            }
+            foreach ($this->getAllGroupCalls() as $call) {
+                // Livestreams we publish to, but not our own live story, which we always stream to (SELF_STREAM).
+                if (!$call instanceof GroupCall || !$call->isJoined() || !$call->isRtmpMode() || !self::playsOnlyDefault($call)) {
+                    continue;
+                }
+                $key = "call:{$call->id}";
+                // We may count as a participant ourselves: one is nobody.
+                if ($call->participantsCount > 1) {
+                    continue;
+                }
+                $idle[$key] = $since = $this->rtmpIdleSince[$key] ?? $now;
+                if ($now - $since < self::RTMP_IDLE_LIMIT) {
+                    continue;
+                }
+                unset($idle[$key]);
+                $this->logger("Leaving $call: nobody watched it while it played only the default video for ".($now - $since).' seconds', Logger::WARNING);
+                try {
+                    $call->leave();
+                } catch (Throwable $e) {
+                    $this->logger($e);
+                }
+            }
+            // Whatever plays something else again (or is gone) starts counting anew.
+            $this->rtmpIdleSince = $idle;
+        }
+
         /** The errors of messages we may not send in a chat: they're not ours to report. */
         private const CANT_WRITE = [
             'CHAT_WRITE_FORBIDDEN', 'CHAT_GUEST_SEND_FORBIDDEN', 'CHAT_SEND_PLAIN_FORBIDDEN', 'CHAT_RESTRICTED',
@@ -2705,6 +2795,12 @@ namespace {
         private const RTMP_URL = '~^rtmps?://~i';
 
         /**
+         * The URL of a Telegram RTMP server followed by a stream key, e.g. rtmps://dc4-1.rtmp.t.me/s/123456:AbCdEf: not
+         * a key with the URL of the file glued to it, nor a URL without a key, which we would stream to for nothing.
+         */
+        private const TELEGRAM_RTMP_URL = '~^rtmps?://[\w-]+\.rtmp\.t\.me/\w+/-?\d+:[\w-]+$~i';
+
+        /**
          * What we publish to a Telegram RTMP server (a livestream or live story started "with another app"), the first
          * argument of a command being its URL followed by the stream key: started if needed (and if $start), looping the
          * default video while the playlist is empty.
@@ -2731,6 +2827,12 @@ namespace {
                 if ($stream === null) {
                     if (!$start) {
                         return "I'm not streaming to this RTMP URL: send `/play <RTMP URL> <URL of a file>` to start.";
+                    }
+                    // Checked only when starting: a stream started before, to a malformed URL, can still be left.
+                    if (!preg_match(self::TELEGRAM_RTMP_URL, $url)) {
+                        return substr_count($url, '://') > 1
+                            ? 'Put a space between the stream key and the URL of the file: '.self::RTMP_HOWTO
+                            : self::RTMP_HOWTO;
                     }
                     if (!$admin) {
                         // Counted before anything can suspend: a concurrent command sees it.
